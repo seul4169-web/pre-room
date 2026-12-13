@@ -46,6 +46,12 @@
   input[type=text]{font:inherit;width:100%;padding:10px;border:1px solid var(--line);border-radius:8px}
   .hidden{display:none}
   .big{width:100%;padding:14px;font-size:17px;margin-top:10px}
+  .modal{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;padding:16px;z-index:9}
+  .modal.hidden{display:none}
+  .modal video{max-width:100%;max-height:80vh;border-radius:10px;background:#000}
+  .modal .box{background:#fff;border-radius:12px;padding:12px;max-width:720px;width:100%}
+  .prog{height:10px;background:var(--sky);border-radius:5px;overflow:hidden;margin-top:8px}
+  .prog>span{display:block;height:100%;width:0;background:var(--ok)}
   .notice{background:#fff8e1;border:1px solid #f0d58a;border-radius:8px;padding:10px;font-size:13px}
 </style>
 </head>
@@ -69,7 +75,7 @@
           <button id="btn-hj" class="ghost">높이뛰기로</button>
           <button id="btn-fr" class="ghost">앞구르기로</button>
         </div>
-        <p class="muted">영상은 학생 기기에서 나오지 않습니다. 이 화면에는 별명과 자기평가 결과만 모이고, 이 창을 닫거나 '수업 종료'를 누르면 모두 사라집니다. 어디에도 저장되지 않습니다.</p>
+        <p class="muted">이 화면에는 별명과 자기평가 결과, 그리고 학생이 직접 보낸 영상만 모입니다. 영상은 학생 기기에서 이 기기로 바로 오고 서버에 저장되지 않으며, 이 창을 닫거나 '수업 종료'를 누르면 모두 사라집니다.</p>
       </div>
       <div class="card" style="text-align:center">
         <h2>QR로 들어오기</h2>
@@ -104,6 +110,14 @@
       </div>
     </div>
   </main>
+  <div id="vmodal" class="modal hidden">
+    <div class="box">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <b id="vtitle"></b><button id="vclose" class="ghost">닫기</button>
+      </div>
+      <video id="vplayer" controls playsinline></video>
+    </div>
+  </div>
 </div>
 
 <!-- ===================== 학생 화면 ===================== -->
@@ -139,11 +153,20 @@
       </div>
 
       <div class="card">
+        <h2>4. 내 영상 보내기 <span class="muted">(선택)</span></h2>
+        <p class="muted">선생님께 보여 드리고 싶을 때만 보내요. 10초 안쪽의 짧은 영상이 좋아요.</p>
+        <input type="file" id="s-video" accept="video/*" capture="environment">
+        <button class="big" id="s-vsend" disabled>선생님께 내 영상 보내기</button>
+        <div class="prog hidden" id="s-vprog"><span></span></div>
+        <p id="s-vmsg" class="muted" style="text-align:center"></p>
+      </div>
+
+      <div class="card">
         <label class="chk"><input type="checkbox" id="s-help"> 선생님이 와서 봐 주셨으면 좋겠어요</label>
         <p id="s-sent" class="muted" style="text-align:center">고르는 대로 선생님 화면에 자동으로 보내져요.</p>
       </div>
 
-      <p class="notice">내 영상과 사진은 이 화면에서 보내지지 않아요. 별명과 고른 답만 선생님 화면으로 가요. 수업이 끝나면 지워져요.</p>
+      <p class="notice">고른 답은 자동으로, 영상은 내가 '보내기'를 눌렀을 때만 선생님 화면으로 가요. 어디에도 저장되지 않고 수업이 끝나면 지워져요.</p>
     </div>
   </div>
 </div>
@@ -203,7 +226,7 @@ function startTeacher(){
   let peer, code;
 
   // 표 머리줄
-  $("thead-row").innerHTML = "<th>별명</th>" + SCENES.map(s=>`<th>${s}</th>`).join("") + "<th>어려운 장면</th><th>오개념</th><th>확인</th>";
+  $("thead-row").innerHTML = "<th>별명</th>" + SCENES.map(s=>`<th>${s}</th>`).join("") + "<th>어려운 장면</th><th>오개념</th><th>확인</th><th>영상</th>";
 
   function openRoom(){
     code = makeCode();
@@ -218,9 +241,29 @@ function startTeacher(){
     });
     peer.on("connection", conn => {
       conn.on("open", () => conn.send({type:"config", sport: SPORT}));
+      const incoming = {};
       conn.on("data", msg => {
-        if (!msg || msg.type !== "result") return;
-        students.set(msg.clientId, {
+        if (!msg) return;
+        if (msg.type === "vstart") {
+          incoming[msg.vid] = { cid: msg.clientId, size: msg.size, mime: String(msg.mime||"video/mp4"), parts: [], got: 0 };
+          ensure(msg.clientId, msg.name).vpct = 0; render(); return;
+        }
+        if (msg.type === "vchunk" && incoming[msg.vid]) {
+          const v = incoming[msg.vid]; v.parts.push(msg.data); v.got += msg.data.byteLength || 0;
+          const st = students.get(v.cid); const pct = Math.min(100, Math.round(v.got / v.size * 100));
+          if (st && st.vpct !== pct) { st.vpct = pct; render(); }
+          return;
+        }
+        if (msg.type === "vend" && incoming[msg.vid]) {
+          const v = incoming[msg.vid]; delete incoming[msg.vid];
+          const st = ensure(v.cid);
+          if (st.video) URL.revokeObjectURL(st.video);
+          st.video = URL.createObjectURL(new Blob(v.parts, {type: v.mime})); st.vpct = null;
+          conn.send({type:"vack"}); render(); return;
+        }
+        if (msg.type !== "result") return;
+        const prev = students.get(msg.clientId) || {};
+        students.set(msg.clientId, { ...prev, cid: msg.clientId,
           name: String(msg.name||"이름 없음").slice(0,12),
           scores: (msg.scores||[]).slice(0,SCENES.length).map(n=>Math.max(0,Math.min(3,Number(n)||0))),
           hard: Number.isInteger(msg.hard) ? msg.hard : -1,
@@ -240,6 +283,17 @@ function startTeacher(){
     });
   }
 
+  function ensure(cid, name){
+    if (!students.has(cid)) students.set(cid, { cid, name: String(name||"이름 없음").slice(0,12), scores: SCENES.map(()=>0), hard:-1, mis:[], help:false });
+    return students.get(cid);
+  }
+  $("tbody").onclick = e => {
+    const b = e.target.closest("button[data-v]"); if (!b) return;
+    const st = students.get(b.dataset.v); if (!st || !st.video) return;
+    $("vtitle").textContent = st.name + "의 영상";
+    $("vplayer").src = st.video; $("vmodal").classList.remove("hidden"); $("vplayer").play().catch(()=>{});
+  };
+  $("vclose").onclick = () => { $("vplayer").pause(); $("vplayer").removeAttribute("src"); $("vmodal").classList.add("hidden"); };
   function bars(el, items, max, fmt){
     el.innerHTML = items.map(([label,val]) => {
       const w = max ? Math.round(val/max*100) : 0;
@@ -271,7 +325,7 @@ function startTeacher(){
     bars($("mis-bars"), mis, Math.max(1,...mis.map(m=>m[1])), v=>v+"명");
 
     // 표
-    if (!list.length){ $("tbody").innerHTML = `<tr><td colspan="${SCENES.length+4}" class="muted">아직 들어온 학생이 없습니다.</td></tr>`; return; }
+    if (!list.length){ $("tbody").innerHTML = `<tr><td colspan="${SCENES.length+5}" class="muted">아직 들어온 학생이 없습니다.</td></tr>`; return; }
     $("tbody").innerHTML = list.map(s => `
       <tr class="${s.help?'help':''}">
         <td class="name">${esc(s.name)}</td>
@@ -279,10 +333,12 @@ function startTeacher(){
         <td>${s.hard>=0 ? esc(SCENES[s.hard]) : '-'}</td>
         <td style="text-align:left">${s.mis.map(i=>`<span class="badge">${esc(MISCONCEPTIONS[i])}</span>`).join(" ") || '-'}</td>
         <td>${s.help ? '<span class="badge warn">확인 필요</span>' : ''}</td>
+        <td>${s.video ? `<button class="ghost" data-v="${esc(s.cid)}">보기</button>` : (s.vpct!=null ? s.vpct+'%' : '')}</td>
       </tr>`).join("");
   }
 
   $("btn-clear").onclick = () => {
+    students.forEach(st => { if (st.video) URL.revokeObjectURL(st.video); });
     if (!students.size) { students.clear(); render(); return; }
     students.clear(); render();
     $("t-status").textContent = "모두 지웠습니다 · 새 방 코드로 다시 시작";
@@ -293,7 +349,7 @@ function startTeacher(){
   $("btn-sample").onclick = () => {
     const names = ["1모둠-1","1모둠-2","2모둠-1","2모둠-2","3모둠-1","3모둠-2"];
     names.forEach((n,k) => students.set("sample-"+k, {
-      name: n + " (예시)",
+      cid: "sample-"+k, name: n + " (예시)",
       scores: SCENES.map(()=>1+Math.floor(Math.random()*3)),
       hard: Math.floor(Math.random()*SCENES.length),
       mis: [Math.floor(Math.random()*MISCONCEPTIONS.length)],
@@ -352,6 +408,7 @@ function startStudent(){
       conn.on("open", () => { $("s-status").textContent = "선생님과 연결됨 · 방 " + code; autoSend(); });
       conn.on("data", msg => {
         if (msg && msg.type === "config") { build(msg.sport); return; }
+        if (msg && msg.type === "vack") { $("s-vmsg").textContent = "선생님께 영상을 보냈어요 ✓"; $("s-vprog").classList.add("hidden"); $("s-vsend").disabled = false; return; }
         if (msg && msg.type === "ack") {
           $("s-sent").textContent = "선생님 화면에 반영됐어요 ✓ 바꾸면 다시 자동으로 보내져요.";
         }
@@ -363,6 +420,41 @@ function startStudent(){
       console.log(err);
     });
   }
+
+  const MAX_MB = 60;
+  $("s-video").onchange = () => {
+    const f = $("s-video").files[0];
+    $("s-vsend").disabled = !f;
+    $("s-vmsg").textContent = f ? (f.size > MAX_MB*1048576 ? "영상이 너무 커요(" + MAX_MB + "MB 이하). 더 짧게 찍어요." : "보낼 준비가 됐어요.") : "";
+    if (f && f.size > MAX_MB*1048576) $("s-vsend").disabled = true;
+  };
+  $("s-vsend").onclick = async () => {
+    const f = $("s-video").files[0]; if (!f) return;
+    const name = $("s-name").value.trim();
+    if (!name){ $("s-vmsg").textContent = "별명을 먼저 써 주세요."; return; }
+    if (!conn || !conn.open){ $("s-vmsg").textContent = "아직 선생님과 연결되지 않았어요."; return; }
+    $("s-vsend").disabled = true; $("s-vprog").classList.remove("hidden");
+    const bar = $("s-vprog").firstElementChild;
+    const vid = "v" + Date.now();
+    conn.send({ type:"vstart", vid, clientId, name, size: f.size, mime: f.type });
+    const CH = 64 * 1024; let off = 0;
+    try {
+      while (off < f.size) {
+        const buf = await f.slice(off, off + CH).arrayBuffer();
+        conn.send({ type:"vchunk", vid, data: buf });
+        off += buf.byteLength;
+        bar.style.width = Math.round(off / f.size * 100) + "%";
+        $("s-vmsg").textContent = "보내는 중… " + Math.round(off / f.size * 100) + "%";
+        const dc = conn.dataChannel;
+        while (dc && dc.bufferedAmount > 4 * 1048576) await new Promise(r => setTimeout(r, 50));
+      }
+      conn.send({ type:"vend", vid });
+      $("s-vmsg").textContent = "선생님 화면에서 받는 중…";
+    } catch(e) {
+      $("s-vmsg").textContent = "보내다가 끊겼어요. 다시 눌러 주세요.";
+      $("s-vsend").disabled = false;
+    }
+  };
 
   let timer = null;
   function autoSend(){
